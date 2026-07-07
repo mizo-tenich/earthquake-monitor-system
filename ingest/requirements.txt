@@ -1,0 +1,4 @@
+# Ingestion Lambda runtime dependency (pure-Python PostgreSQL driver,
+# so the deployment .zip needs no compiled/native wheels).
+# boto3 is provided by the Lambda runtime.
+pg8000==1.31.2

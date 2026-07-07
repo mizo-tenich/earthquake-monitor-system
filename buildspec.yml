@@ -1,0 +1,35 @@
+version: 0.2
+
+# Built in AWS CodeBuild (see templates/build.yaml) so no local Docker/Python
+# toolchain is required. Produces two artifacts:
+#   * container image  -> ECR  ($ECR_URI:$IMAGE_TAG and :latest)
+#   * ingestion Lambda -> s3://$ARTIFACTS_BUCKET/lambda/ingest-$IMAGE_TAG.zip
+# ECR_URI and ARTIFACTS_BUCKET are injected by the CodeBuild project;
+# IMAGE_TAG is passed per build via --environment-variables-override.
+
+env:
+  variables:
+    IMAGE_TAG: latest
+
+phases:
+  pre_build:
+    commands:
+      - echo "Logging in to ECR ${ECR_URI%/*}"
+      - aws ecr get-login-password --region "$AWS_DEFAULT_REGION" | docker login --username AWS --password-stdin "${ECR_URI%/*}"
+  build:
+    commands:
+      - echo "Building container image $ECR_URI:$IMAGE_TAG"
+      - docker build -t "$ECR_URI:$IMAGE_TAG" -t "$ECR_URI:latest" app
+      - echo "Building ingestion Lambda package"
+      - rm -rf build/lambda && mkdir -p build/lambda
+      - python3 -m pip install -q -r ingest/requirements.txt -t build/lambda
+      - cp ingest/handler.py build/lambda/
+      - cd build/lambda && zip -qr ../ingest.zip . && cd ../..
+  post_build:
+    commands:
+      - echo "Pushing image to ECR"
+      - docker push "$ECR_URI:$IMAGE_TAG"
+      - docker push "$ECR_URI:latest"
+      - echo "Uploading Lambda package"
+      - aws s3 cp build/ingest.zip "s3://$ARTIFACTS_BUCKET/lambda/ingest-$IMAGE_TAG.zip"
+      - echo "Build complete"

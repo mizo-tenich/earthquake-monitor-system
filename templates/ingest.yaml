@@ -1,0 +1,165 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Earthquake Monitor - Ingestion layer.
+  A VPC-attached Lambda pulls the USGS earthquake feed on an EventBridge
+  schedule and upserts events into RDS. Failures are captured in an SQS
+  dead-letter queue. Emits a custom CloudWatch freshness metric.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: earthquake-monitor
+
+  PrivateSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+
+  LambdaSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+
+  DbSecretArn:
+    Type: String
+  DbHost:
+    Type: String
+  DbPort:
+    Type: String
+    Default: '5432'
+  DbName:
+    Type: String
+    Default: earthquake
+
+  LambdaCodeS3Bucket:
+    Type: String
+    Description: S3 bucket holding the built Lambda deployment package.
+  LambdaCodeS3Key:
+    Type: String
+    Description: S3 key of the built Lambda .zip (includes vendored deps).
+
+  MetricNamespace:
+    Type: String
+    Default: EarthquakeMonitor
+
+  UsgsFeedUrl:
+    Type: String
+    Default: https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/all_day.geojson
+    Description: USGS summary feed polled on every scheduled run.
+
+  ScheduleExpression:
+    Type: String
+    Default: rate(5 minutes)
+
+Resources:
+
+  # --- Dead-letter queue for failed async invocations ---------------------
+  IngestDlq:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${ProjectName}-ingest-dlq'
+      MessageRetentionPeriod: 1209600  # 14 days
+      SqsManagedSseEnabled: true
+
+  # --- Lambda execution role (least privilege) ----------------------------
+  IngestFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        # Grants ENI management for VPC access + CloudWatch Logs.
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: ingest-permissions
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadDbSecret
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DbSecretArn
+              - Sid: SendToDlq
+                Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt IngestDlq.Arn
+              - Sid: PutFreshnessMetric
+                Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace: !Ref MetricNamespace
+
+  # --- Ingestion Lambda ---------------------------------------------------
+  IngestFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-ingest'
+      Runtime: python3.12
+      Handler: handler.lambda_handler
+      Timeout: 120
+      MemorySize: 256
+      Role: !GetAtt IngestFunctionRole.Arn
+      Code:
+        S3Bucket: !Ref LambdaCodeS3Bucket
+        S3Key: !Ref LambdaCodeS3Key
+      DeadLetterConfig:
+        TargetArn: !GetAtt IngestDlq.Arn
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroupId
+        SubnetIds: !Ref PrivateSubnetIds
+      Environment:
+        Variables:
+          DB_SECRET_ARN: !Ref DbSecretArn
+          DB_HOST: !Ref DbHost
+          DB_PORT: !Ref DbPort
+          DB_NAME: !Ref DbName
+          USGS_FEED_URL: !Ref UsgsFeedUrl
+          METRIC_NAMESPACE: !Ref MetricNamespace
+
+  IngestLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ProjectName}-ingest'
+      RetentionInDays: 30
+
+  # --- Limit async retries before messages go to the DLQ ------------------
+  IngestInvokeConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref IngestFunction
+      Qualifier: $LATEST
+      MaximumRetryAttempts: 1
+
+  # --- EventBridge schedule ----------------------------------------------
+  IngestSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-ingest-schedule'
+      Description: Periodic trigger for the USGS ingestion Lambda.
+      ScheduleExpression: !Ref ScheduleExpression
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt IngestFunction.Arn
+          Id: ingest-lambda
+
+  IngestSchedulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref IngestFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt IngestSchedule.Arn
+
+Outputs:
+  IngestFunctionName:
+    Value: !Ref IngestFunction
+  IngestFunctionArn:
+    Value: !GetAtt IngestFunction.Arn
+  IngestDlqArn:
+    Value: !GetAtt IngestDlq.Arn
+  IngestDlqName:
+    Value: !GetAtt IngestDlq.QueueName

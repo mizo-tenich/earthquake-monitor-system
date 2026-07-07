@@ -1,0 +1,123 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Earthquake Monitor - Security groups.
+  Implements a least-privilege, tiered network security model:
+  Internet -> ALB -> ECS (app) -> RDS, with Lambda also allowed into RDS.
+  Ingress rules are declared as standalone resources to avoid circular
+  dependencies between the security groups.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: earthquake-monitor
+
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC in which to create the security groups.
+
+  AppPort:
+    Type: Number
+    Default: 8000
+    Description: TCP port the FastAPI container listens on.
+
+  DbPort:
+    Type: Number
+    Default: 5432
+    Description: PostgreSQL port.
+
+Resources:
+
+  # --- ALB security group -------------------------------------------------
+  # Public entry point: accepts HTTP/HTTPS from the internet.
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub '${ProjectName} ALB - public HTTP/HTTPS ingress'
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - Description: HTTPS from anywhere
+          IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+        - Description: HTTP from anywhere (redirected to HTTPS at the listener)
+          IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-alb-sg'
+
+  # --- ECS service security group -----------------------------------------
+  # Only reachable from the ALB on the application port.
+  EcsSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub '${ProjectName} ECS tasks - ingress from ALB only'
+      VpcId: !Ref VpcId
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-ecs-sg'
+
+  EcsIngressFromAlb:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref EcsSecurityGroup
+      Description: App traffic from the ALB
+      IpProtocol: tcp
+      FromPort: !Ref AppPort
+      ToPort: !Ref AppPort
+      SourceSecurityGroupId: !Ref AlbSecurityGroup
+
+  # --- Lambda security group ----------------------------------------------
+  # Egress-only (reaches USGS via NAT and RDS via the DB SG rule below).
+  LambdaSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub '${ProjectName} ingest Lambda - egress to USGS and RDS'
+      VpcId: !Ref VpcId
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-lambda-sg'
+
+  # --- RDS security group -------------------------------------------------
+  # Accepts PostgreSQL only from the ECS tasks and the ingest Lambda.
+  RdsSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub '${ProjectName} RDS - PostgreSQL from ECS and Lambda only'
+      VpcId: !Ref VpcId
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-rds-sg'
+
+  RdsIngressFromEcs:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref RdsSecurityGroup
+      Description: PostgreSQL from ECS tasks
+      IpProtocol: tcp
+      FromPort: !Ref DbPort
+      ToPort: !Ref DbPort
+      SourceSecurityGroupId: !Ref EcsSecurityGroup
+
+  RdsIngressFromLambda:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref RdsSecurityGroup
+      Description: PostgreSQL from ingest Lambda
+      IpProtocol: tcp
+      FromPort: !Ref DbPort
+      ToPort: !Ref DbPort
+      SourceSecurityGroupId: !Ref LambdaSecurityGroup
+
+Outputs:
+  AlbSecurityGroupId:
+    Value: !Ref AlbSecurityGroup
+  EcsSecurityGroupId:
+    Value: !Ref EcsSecurityGroup
+  LambdaSecurityGroupId:
+    Value: !Ref LambdaSecurityGroup
+  RdsSecurityGroupId:
+    Value: !Ref RdsSecurityGroup

@@ -1,0 +1,13 @@
+# Build artifacts produced by scripts/deploy.sh
+build/
+*.zip
+*.pem
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Local env
+.env

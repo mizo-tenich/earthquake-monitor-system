@@ -1,0 +1,163 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Earthquake Monitor - Data layer.
+  Multi-AZ RDS for PostgreSQL in the isolated subnets, credentials generated and
+  stored in AWS Secrets Manager, encryption at rest (KMS) and in transit
+  (rds.force_ssl), Performance Insights and CloudWatch log exports.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: earthquake-monitor
+
+  IsolatedSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Isolated subnets for the DB subnet group.
+
+  RdsSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: Security group controlling access to RDS.
+
+  DbName:
+    Type: String
+    Default: earthquake
+    AllowedPattern: '^[a-zA-Z][a-zA-Z0-9_]*$'
+
+  DbMasterUsername:
+    Type: String
+    Default: eqadmin
+    AllowedPattern: '^[a-zA-Z][a-zA-Z0-9_]*$'
+
+  DbInstanceClass:
+    Type: String
+    Default: db.t4g.micro
+    Description: RDS instance class (Graviton by default for cost efficiency).
+
+  DbEngineVersion:
+    Type: String
+    Default: '16'
+    Description: PostgreSQL major version (RDS resolves the latest supported minor).
+
+  DbAllocatedStorage:
+    Type: Number
+    Default: 20
+    MinValue: 20
+    Description: Allocated storage in GiB (gp3).
+
+  MultiAz:
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'true'
+    Description: Set true (prod-grade) to provision a standby replica in a second AZ.
+
+  BackupRetentionDays:
+    Type: Number
+    Default: 7
+    MinValue: 1
+    MaxValue: 35
+
+  DeletionProtection:
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'false'
+    Description: Set 'true' for production. 'false' allows clean teardown of the demo.
+
+Conditions:
+  IsMultiAz: !Equals [!Ref MultiAz, 'true']
+  ProtectFromDeletion: !Equals [!Ref DeletionProtection, 'true']
+
+Resources:
+
+  # --- DB subnet group (isolated tier) ------------------------------------
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: !Sub '${ProjectName} isolated DB subnets'
+      SubnetIds: !Ref IsolatedSubnetIds
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-db-subnets'
+
+  # --- Credentials secret (password auto-generated) -----------------------
+  DbSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      # No explicit Name: a fixed name lingers in Secrets Manager's deletion
+      # recovery window and blocks recreation on redeploy. CloudFormation
+      # auto-names it; everything references it by ARN, so that is fine.
+      Description: !Sub 'Master credentials for ${ProjectName} RDS'
+      GenerateSecretString:
+        SecretStringTemplate: !Sub '{"username":"${DbMasterUsername}"}'
+        GenerateStringKey: password
+        PasswordLength: 32
+        ExcludePunctuation: true
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # --- Parameter group: enforce TLS in transit ----------------------------
+  DbParameterGroup:
+    Type: AWS::RDS::DBParameterGroup
+    Properties:
+      Description: !Sub '${ProjectName} - force SSL connections'
+      Family: postgres16
+      Parameters:
+        rds.force_ssl: '1'
+
+  # --- RDS instance -------------------------------------------------------
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      DBInstanceIdentifier: !Sub '${ProjectName}-pg'
+      Engine: postgres
+      EngineVersion: !Ref DbEngineVersion
+      DBInstanceClass: !Ref DbInstanceClass
+      DBName: !Ref DbName
+      MasterUsername: !Sub '{{resolve:secretsmanager:${DbSecret}:SecretString:username}}'
+      MasterUserPassword: !Sub '{{resolve:secretsmanager:${DbSecret}:SecretString:password}}'
+      AllocatedStorage: !Ref DbAllocatedStorage
+      StorageType: gp3
+      StorageEncrypted: true
+      MultiAZ: !If [IsMultiAz, true, false]
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      DBParameterGroupName: !Ref DbParameterGroup
+      VPCSecurityGroups:
+        - !Ref RdsSecurityGroupId
+      PubliclyAccessible: false
+      BackupRetentionPeriod: !Ref BackupRetentionDays
+      DeletionProtection: !If [ProtectFromDeletion, true, false]
+      EnablePerformanceInsights: true
+      PerformanceInsightsRetentionPeriod: 7
+      EnableCloudwatchLogsExports:
+        - postgresql
+      AutoMinorVersionUpgrade: true
+      CopyTagsToSnapshot: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-pg'
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # --- Attach the DB connection details back into the secret --------------
+  DbSecretAttachment:
+    Type: AWS::SecretsManager::SecretTargetAttachment
+    Properties:
+      SecretId: !Ref DbSecret
+      TargetId: !Ref Database
+      TargetType: AWS::RDS::DBInstance
+
+Outputs:
+  DbEndpointAddress:
+    Description: RDS endpoint hostname.
+    Value: !GetAtt Database.Endpoint.Address
+  DbEndpointPort:
+    Description: RDS endpoint port.
+    Value: !GetAtt Database.Endpoint.Port
+  DbName:
+    Description: Initial database name.
+    Value: !Ref DbName
+  DbSecretArn:
+    Description: ARN of the Secrets Manager secret holding DB credentials.
+    Value: !Ref DbSecret

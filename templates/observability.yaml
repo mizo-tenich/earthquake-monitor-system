@@ -1,0 +1,333 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Earthquake Monitor - Observability layer.
+  SNS alerting, SLI-aligned CloudWatch alarms (API availability burn-rate, API
+  latency, ingestion freshness, DLQ, RDS health) and an operations dashboard.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: earthquake-monitor
+
+  AlertEmail:
+    Type: String
+    Default: ''
+    Description: Optional email address subscribed to the SNS alert topic.
+
+  LoadBalancerFullName:
+    Type: String
+  TargetGroupFullName:
+    Type: String
+  ClusterName:
+    Type: String
+  ServiceName:
+    Type: String
+  DbInstanceId:
+    Type: String
+  IngestDlqName:
+    Type: String
+  IngestFunctionName:
+    Type: String
+  MetricNamespace:
+    Type: String
+    Default: EarthquakeMonitor
+
+  LatencySloSeconds:
+    Type: Number
+    Default: 0.4
+    Description: API latency SLO threshold (p95, seconds).
+  FreshnessSloSeconds:
+    Type: Number
+    Default: 900
+    Description: Ingestion freshness SLO threshold (seconds).
+
+Conditions:
+  HasEmail: !Not [!Equals [!Ref AlertEmail, '']]
+
+Resources:
+
+  # --- SNS alert topic ----------------------------------------------------
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-alerts'
+      DisplayName: !Sub '${ProjectName} alerts'
+
+  AlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasEmail
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # --- SLI 1: API availability (fast burn-rate) ---------------------------
+  # Alarms when the 5xx error rate exceeds ~1% over 5 minutes, a fast burn
+  # against a 99.9% availability SLO.
+  ApiAvailabilityFastBurnAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-api-availability-fast-burn'
+      AlarmDescription: 5xx error rate > 1% over 5 minutes (fast error-budget burn).
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: 1
+      EvaluationPeriods: 1
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+      OKActions:
+        - !Ref AlertTopic
+      Metrics:
+        - Id: errors
+          Label: 5xx count
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApplicationELB
+              MetricName: HTTPCode_Target_5XX_Count
+              Dimensions:
+                - Name: LoadBalancer
+                  Value: !Ref LoadBalancerFullName
+            Period: 300
+            Stat: Sum
+        - Id: requests
+          Label: request count
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApplicationELB
+              MetricName: RequestCount
+              Dimensions:
+                - Name: LoadBalancer
+                  Value: !Ref LoadBalancerFullName
+            Period: 300
+            Stat: Sum
+        - Id: error_rate
+          Label: error rate %
+          Expression: '100 * (errors / (requests + 1))'
+          ReturnData: true
+
+  # --- SLI 2: API latency -------------------------------------------------
+  ApiLatencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-api-latency-p95'
+      AlarmDescription: !Sub 'ALB p95 target response time > ${LatencySloSeconds}s.'
+      Namespace: AWS/ApplicationELB
+      MetricName: TargetResponseTime
+      Dimensions:
+        - Name: LoadBalancer
+          Value: !Ref LoadBalancerFullName
+      ExtendedStatistic: p95
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: !Ref LatencySloSeconds
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+
+  UnhealthyHostsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-unhealthy-hosts'
+      AlarmDescription: One or more ECS targets are unhealthy.
+      Namespace: AWS/ApplicationELB
+      MetricName: UnHealthyHostCount
+      Dimensions:
+        - Name: LoadBalancer
+          Value: !Ref LoadBalancerFullName
+        - Name: TargetGroup
+          Value: !Ref TargetGroupFullName
+      Statistic: Maximum
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: 0
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+
+  # --- SLI 3: Ingestion freshness -----------------------------------------
+  # IngestionLagSeconds is published by the Lambda on each run.
+  IngestionFreshnessAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-ingestion-freshness'
+      AlarmDescription: !Sub 'Data freshness lag exceeded ${FreshnessSloSeconds}s.'
+      Namespace: !Ref MetricNamespace
+      MetricName: IngestionLagSeconds
+      Statistic: Maximum
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: !Ref FreshnessSloSeconds
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      # 'missing' avoids a false page before the first ingestion run; Lambda
+      # failure modes are covered by the errors and DLQ alarms below.
+      TreatMissingData: missing
+      AlarmActions:
+        - !Ref AlertTopic
+
+  IngestErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-ingest-errors'
+      AlarmDescription: Ingestion Lambda reported execution errors.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref IngestFunctionName
+      Statistic: Sum
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: 0
+      Period: 300
+      EvaluationPeriods: 1
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+
+  IngestDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-ingest-dlq'
+      AlarmDescription: Messages present in the ingestion dead-letter queue.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !Ref IngestDlqName
+      Statistic: Maximum
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: 0
+      Period: 300
+      EvaluationPeriods: 1
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+
+  # --- RDS health ---------------------------------------------------------
+  RdsCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-rds-cpu'
+      AlarmDescription: RDS CPU utilization high.
+      Namespace: AWS/RDS
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value: !Ref DbInstanceId
+      Statistic: Average
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: 80
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+
+  RdsStorageAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-rds-free-storage'
+      AlarmDescription: RDS free storage below 2 GiB.
+      Namespace: AWS/RDS
+      MetricName: FreeStorageSpace
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value: !Ref DbInstanceId
+      Statistic: Minimum
+      ComparisonOperator: LessThanThreshold
+      Threshold: 2147483648
+      Period: 300
+      EvaluationPeriods: 1
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+
+  # --- Operations dashboard ----------------------------------------------
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-ops'
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric", "x": 0, "y": 0, "width": 12, "height": 6,
+              "properties": {
+                "title": "API requests & 5xx",
+                "region": "${AWS::Region}",
+                "stacked": false,
+                "metrics": [
+                  [ "AWS/ApplicationELB", "RequestCount", "LoadBalancer", "${LoadBalancerFullName}", { "stat": "Sum" } ],
+                  [ "AWS/ApplicationELB", "HTTPCode_Target_5XX_Count", "LoadBalancer", "${LoadBalancerFullName}", { "stat": "Sum" } ]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 12, "y": 0, "width": 12, "height": 6,
+              "properties": {
+                "title": "API latency (p50/p95)",
+                "region": "${AWS::Region}",
+                "metrics": [
+                  [ "AWS/ApplicationELB", "TargetResponseTime", "LoadBalancer", "${LoadBalancerFullName}", { "stat": "p50" } ],
+                  [ "AWS/ApplicationELB", "TargetResponseTime", "LoadBalancer", "${LoadBalancerFullName}", { "stat": "p95" } ]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 0, "y": 6, "width": 12, "height": 6,
+              "properties": {
+                "title": "Ingestion freshness (s)",
+                "region": "${AWS::Region}",
+                "annotations": { "horizontal": [ { "label": "SLO", "value": ${FreshnessSloSeconds} } ] },
+                "metrics": [
+                  [ "${MetricNamespace}", "IngestionLagSeconds", { "stat": "Maximum" } ]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 12, "y": 6, "width": 12, "height": 6,
+              "properties": {
+                "title": "RDS CPU & connections",
+                "region": "${AWS::Region}",
+                "metrics": [
+                  [ "AWS/RDS", "CPUUtilization", "DBInstanceIdentifier", "${DbInstanceId}", { "stat": "Average" } ],
+                  [ "AWS/RDS", "DatabaseConnections", "DBInstanceIdentifier", "${DbInstanceId}", { "stat": "Average", "yAxis": "right" } ]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 0, "y": 12, "width": 12, "height": 6,
+              "properties": {
+                "title": "Ingestion invocations & errors",
+                "region": "${AWS::Region}",
+                "metrics": [
+                  [ "AWS/Lambda", "Invocations", "FunctionName", "${IngestFunctionName}", { "stat": "Sum" } ],
+                  [ "AWS/Lambda", "Errors", "FunctionName", "${IngestFunctionName}", { "stat": "Sum" } ]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 12, "y": 12, "width": 12, "height": 6,
+              "properties": {
+                "title": "Ingestion DLQ depth",
+                "region": "${AWS::Region}",
+                "metrics": [
+                  [ "AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${IngestDlqName}", { "stat": "Maximum" } ]
+                ]
+              }
+            }
+          ]
+        }
+
+Outputs:
+  AlertTopicArn:
+    Value: !Ref AlertTopic
+  DashboardName:
+    Value: !Sub '${ProjectName}-ops'

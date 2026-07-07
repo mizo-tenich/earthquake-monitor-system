@@ -1,0 +1,164 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Earthquake Monitor - Root stack.
+  Orchestrates the network, security, data, ingestion, compute and
+  observability nested stacks. Deploy with `aws cloudformation package` +
+  `deploy` (see scripts/deploy.sh). Target region: us-east-2.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: earthquake-monitor
+
+  # Network / cost profile
+  VpcCidr:
+    Type: String
+    Default: 10.20.0.0/16
+  SingleNatGateway:
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'false'
+
+  # Data
+  DbInstanceClass:
+    Type: String
+    Default: db.t4g.micro
+  MultiAz:
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'true'
+  DeletionProtection:
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'false'
+
+  # Compute
+  DomainName:
+    Type: String
+    Description: Fully-qualified hostname for the app (e.g. earthquake.miz0.com).
+  DnsMode:
+    Type: String
+    AllowedValues: [managed, external]
+    Default: managed
+    Description: managed = create cert+Route53 in-account; external = pre-issued cert + manual DNS.
+  HostedZoneId:
+    Type: String
+    Default: ''
+    Description: Route53 hosted zone id that owns DomainName (managed mode only).
+  CertificateArn:
+    Type: String
+    Default: ''
+    Description: Pre-issued ACM certificate ARN (external mode only).
+  ContainerImage:
+    Type: String
+    Description: ECR image URI for the FastAPI app.
+  DesiredCount:
+    Type: Number
+    Default: 2
+
+  # Ingestion artifact (built + uploaded by deploy.sh)
+  LambdaCodeS3Bucket:
+    Type: String
+  LambdaCodeS3Key:
+    Type: String
+
+  # Observability
+  AlertEmail:
+    Type: String
+    Default: ''
+
+Resources:
+
+  NetworkStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: network.yaml
+      Parameters:
+        ProjectName: !Ref ProjectName
+        VpcCidr: !Ref VpcCidr
+        SingleNatGateway: !Ref SingleNatGateway
+
+  SecurityStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: security.yaml
+      Parameters:
+        ProjectName: !Ref ProjectName
+        VpcId: !GetAtt NetworkStack.Outputs.VpcId
+
+  DataStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: data.yaml
+      Parameters:
+        ProjectName: !Ref ProjectName
+        IsolatedSubnetIds: !GetAtt NetworkStack.Outputs.IsolatedSubnetIds
+        RdsSecurityGroupId: !GetAtt SecurityStack.Outputs.RdsSecurityGroupId
+        DbInstanceClass: !Ref DbInstanceClass
+        MultiAz: !Ref MultiAz
+        DeletionProtection: !Ref DeletionProtection
+
+  IngestStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: ingest.yaml
+      Parameters:
+        ProjectName: !Ref ProjectName
+        PrivateSubnetIds: !GetAtt NetworkStack.Outputs.PrivateSubnetIds
+        LambdaSecurityGroupId: !GetAtt SecurityStack.Outputs.LambdaSecurityGroupId
+        DbSecretArn: !GetAtt DataStack.Outputs.DbSecretArn
+        DbHost: !GetAtt DataStack.Outputs.DbEndpointAddress
+        DbPort: !GetAtt DataStack.Outputs.DbEndpointPort
+        DbName: !GetAtt DataStack.Outputs.DbName
+        LambdaCodeS3Bucket: !Ref LambdaCodeS3Bucket
+        LambdaCodeS3Key: !Ref LambdaCodeS3Key
+
+  ComputeStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: compute.yaml
+      Parameters:
+        ProjectName: !Ref ProjectName
+        VpcId: !GetAtt NetworkStack.Outputs.VpcId
+        PublicSubnetIds: !GetAtt NetworkStack.Outputs.PublicSubnetIds
+        PrivateSubnetIds: !GetAtt NetworkStack.Outputs.PrivateSubnetIds
+        AlbSecurityGroupId: !GetAtt SecurityStack.Outputs.AlbSecurityGroupId
+        EcsSecurityGroupId: !GetAtt SecurityStack.Outputs.EcsSecurityGroupId
+        DomainName: !Ref DomainName
+        DnsMode: !Ref DnsMode
+        HostedZoneId: !Ref HostedZoneId
+        CertificateArn: !Ref CertificateArn
+        ContainerImage: !Ref ContainerImage
+        DbSecretArn: !GetAtt DataStack.Outputs.DbSecretArn
+        DbHost: !GetAtt DataStack.Outputs.DbEndpointAddress
+        DbPort: !GetAtt DataStack.Outputs.DbEndpointPort
+        DbName: !GetAtt DataStack.Outputs.DbName
+        DesiredCount: !Ref DesiredCount
+
+  ObservabilityStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: observability.yaml
+      Parameters:
+        ProjectName: !Ref ProjectName
+        AlertEmail: !Ref AlertEmail
+        LoadBalancerFullName: !GetAtt ComputeStack.Outputs.LoadBalancerFullName
+        TargetGroupFullName: !GetAtt ComputeStack.Outputs.TargetGroupFullName
+        ClusterName: !GetAtt ComputeStack.Outputs.ClusterName
+        ServiceName: !GetAtt ComputeStack.Outputs.ServiceName
+        DbInstanceId: !Sub '${ProjectName}-pg'
+        IngestDlqName: !GetAtt IngestStack.Outputs.IngestDlqName
+        IngestFunctionName: !GetAtt IngestStack.Outputs.IngestFunctionName
+
+Outputs:
+  ApiUrl:
+    Description: Public HTTPS URL of the API/web app.
+    Value: !GetAtt ComputeStack.Outputs.AppUrl
+  LoadBalancerDnsName:
+    Value: !GetAtt ComputeStack.Outputs.LoadBalancerDnsName
+  DbSecretArn:
+    Value: !GetAtt DataStack.Outputs.DbSecretArn
+  IngestFunctionName:
+    Value: !GetAtt IngestStack.Outputs.IngestFunctionName
+  AlertTopicArn:
+    Value: !GetAtt ObservabilityStack.Outputs.AlertTopicArn
